@@ -1,98 +1,124 @@
+
 name: Release
 
 # 发布流水线：推送 v* tag 或手动 dispatch 触发。
-# 产物包括桌面 6 目标（linux/darwin/windows × amd64/arm64）、Android arm64 签名 APK、
-# iOS arm64 后端（darwin/arm64 编译后打 Mach-O 补丁并做 ad-hoc 重签；
-# 不含 ObjC 壳/IPA/分发签名）以及多架构 Docker 镜像（GHCR，linux/amd64 + linux/arm64）。
-# 发布前应确保该提交已通过 CI（本工作流只构建/校验/发布，不重复测试）。
-# Android 签名使用 4 个 Secrets：ANDROID_KEYSTORE_BASE64、ANDROID_KEYSTORE_PASSWORD、
-# ANDROID_KEY_ALIAS、ANDROID_KEY_PASSWORD；缺失时 android-apk job 明确失败。
-# GHCR 登录仅使用自动提供的 GITHUB_TOKEN（仅 docker job 申请 packages: write
-# 与 actions: write 用于 GHA 构建缓存）。
-# 仅使用自动提供的 GITHUB_TOKEN 执行发布。
+# 产物包括：
+# 桌面 6 目标（linux/darwin/windows × amd64/arm64）
+# Android arm64 签名 APK
+# iOS arm64 后端
+# Docker Hub 多架构镜像（linux/amd64 + linux/arm64 + linux/arm/v7）
+#
+# 发布前应确保该提交已通过 CI。
+# 本工作流负责构建、校验和发布，不重复执行测试。
+#
+# Android 签名需要 4 个 Secrets：
+# ANDROID_KEYSTORE_BASE64
+# ANDROID_KEYSTORE_PASSWORD
+# ANDROID_KEY_ALIAS
+# ANDROID_KEY_PASSWORD
+#
+# Docker Hub 登录需要 2 个 Secrets：
+# DOCKER_HUB_USER
+# DOCKER_HUB_TOKEN
+#
+# GitHub Release 使用自动提供的 GITHUB_TOKEN。
+
 on:
   push:
     tags:
       - 'v*'
+
   workflow_dispatch:
     inputs:
       version:
-        description: '发布版本/ tag（按原样注入与发布，如 v2.0.0）'
+        description: '发布版本/tag（按原样注入与发布，如 v2.0.0）'
         required: false
         default: 'v2.0.0'
         type: string
+
       prerelease:
         description: '是否标记为预发布'
         required: false
         default: false
         type: boolean
 
-# 默认最小权限：仅 `release` job 需要创建/更新 Release 与上传资产（contents: write），
-# 仅 `docker` job 需要推送 GHCR 镜像并写 GHA 缓存（packages: write、actions: write），
-# 其余 job 一律只读仓库内容。
+# 默认最小权限。
 permissions:
   contents: read
 
-# 防止同一版本并发重复发布：排队而非取消，避免上传中断。
+# 防止同一版本并发重复发布，排队而非取消。
 concurrency:
   group: release-${{ github.event_name == 'workflow_dispatch' && github.event.inputs.version || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
+
+  # =========================================================
+  # 1. 静态检查
+  # =========================================================
   lint:
-    # 发布前先做脚本与工作流静态检查，避免带病进入构建/发布。
+    name: Lint
     runs-on: ubuntu-latest
+
     permissions:
       contents: read
+
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      # runner 固定为 linux/amd64；shellcheck 使用 runner 预装版本，
-      # 先打印版本以便追溯对 runner 的假设；任一告警即失败。
+      # ShellCheck
       - name: Shellcheck
         run: |
           shellcheck --version
           shellcheck scripts/*.sh docker/*.sh
 
-      # 不依赖 Go 工具链：下载固定版本 actionlint linux/amd64 二进制，
-      # 校验 SHA-256 后解压到 /tmp，保证检查结果可复现。
+      # 安装固定版本 actionlint
       - name: Install actionlint
         run: |
           version="1.7.12"
           url="https://github.com/rhysd/actionlint/releases/download/v${version}/actionlint_${version}_linux_amd64.tar.gz"
           sha256="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+
           curl -fsSL --retry 3 -o /tmp/actionlint.tar.gz "$url"
+
           echo "${sha256}  /tmp/actionlint.tar.gz" | sha256sum -c -
+
           tar -xzf /tmp/actionlint.tar.gz -C /tmp actionlint
+
           /tmp/actionlint --version
 
-      # 在仓库根执行，扫描 .github/workflows/ 下全部工作流；
-      # run: 内嵌脚本由 actionlint 调用 shellcheck 一并检查。
+      # 检查所有 GitHub Actions 工作流
       - name: Actionlint
         run: /tmp/actionlint
 
+
+  # =========================================================
+  # 2. Android ARM64 签名 APK
+  # =========================================================
   android-apk:
-    # Android arm64 签名 APK：Go 后端交叉编译为可执行 ELF 命名 libcfdata.so，
-    # 由 Java WebView 壳启动；Gradle assembleRelease 产出签名 APK。
     name: Android APK
     needs: lint
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
+      # Java
       - name: Setup Java
         uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
 
+      # Go
       - name: Setup Go
         uses: actions/setup-go@v6
         with:
           go-version: '1.27.4'
 
+      # Node
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
@@ -100,19 +126,19 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
-      # compileSdk 35 需要 android-35 平台与 build-tools 35.0.0。
+      # Android SDK
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
         with:
-          # setup-android 按空格切分包名：sdkmanager 包 ID 本身含分号，故这里用空格分隔多个包。
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
 
+      # Gradle
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: '8.10.2'
 
-      # tag push 用 ref_name；dispatch 用输入 version（trim 后非空，不强制 v 前缀）。
+      # 解析版本
       - name: Resolve version
         id: version
         env:
@@ -125,32 +151,35 @@ jobs:
           else
             raw="$REF_NAME"
           fi
-          # 去除首尾空白（含尾部换行）；内部 CR/LF 等非法字符由下方字符集校验拒绝，
-          # 避免多行输入注入 GITHUB_OUTPUT。校验在写 output 之前完成。
-          version=$(printf '%s' "$raw" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+
+          version=$(printf '%s' "$raw" | sed \
+            -e 's/^[[:space:]]*//' \
+            -e 's/[[:space:]]*$//')
+
           case "$version" in
             ''|*[!0-9A-Za-z._-]*)
-              echo "::error::版本号非法（仅允许 0-9A-Za-z._-，可带 v 前缀）"
+              echo "::error::版本号非法（仅允许 0-9A-Za-z._-）"
               exit 1
               ;;
           esac
+
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      # 内嵌根证书包不入库，go:embed 需要它存在；Android 构建前强制下载。
+      # 下载 CA 根证书
       - name: Fetch CA bundle
         run: ./scripts/fetch-ca.sh --force
 
-      # go:embed 需要 internal/webui/dist，先构建前端。
+      # 前端安装
       - name: Frontend install
         working-directory: web
         run: npm ci
 
+      # 前端构建
       - name: Frontend build
         working-directory: web
         run: npm run build
 
-      # v2 入口为 ./cmd/cfdata；交叉编译为 Android arm64 可执行 ELF，
-      # 命名为 libcfdata.so 放入 jniLibs，供 WebView 壳 ProcessBuilder 启动。
+      # Android ARM64 后端
       - name: Build Android backend
         env:
           GOOS: android
@@ -161,23 +190,28 @@ jobs:
           go build -trimpath \
             -ldflags "-s -w -X main.version=${VERSION}" \
             -o app/src/main/jniLibs/arm64-v8a/libcfdata.so ./cmd/cfdata
+
           file app/src/main/jniLibs/arm64-v8a/libcfdata.so
 
-      # 从 Secrets 解码签名 keystore；缺失或为空时明确失败，绝不产出未签名 APK。
+      # 准备签名证书
       - name: Prepare Release Keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
           if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "::error::ANDROID_KEYSTORE_BASE64 secret is required for release APK signing."
-            exit 1
-          fi
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/cfdata-release.keystore"
-          if [ ! -s "$RUNNER_TEMP/cfdata-release.keystore" ]; then
-            echo "::error::解码后的 keystore 为空，请检查 ANDROID_KEYSTORE_BASE64。"
+            echo "::error::ANDROID_KEYSTORE_BASE64 secret is required."
             exit 1
           fi
 
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" \
+            | base64 -d > "$RUNNER_TEMP/cfdata-release.keystore"
+
+          if [ ! -s "$RUNNER_TEMP/cfdata-release.keystore" ]; then
+            echo "::error::解码后的 keystore 为空。"
+            exit 1
+          fi
+
+      # 构建签名 APK
       - name: Build release APK
         env:
           ANDROID_KEYSTORE_FILE: ${{ runner.temp }}/cfdata-release.keystore
@@ -187,44 +221,58 @@ jobs:
           ANDROID_VERSION_NAME: ${{ steps.version.outputs.version }}
         run: gradle assembleRelease --no-daemon
 
-      # 校验 APK 确实打包了后端 ELF，避免壳启动时找不到 libcfdata.so。
+      # 检查 APK 后端文件
       - name: Verify APK Contains Backend
         run: |
-          unzip -l app/build/outputs/apk/release/app-release.apk | tee "$RUNNER_TEMP/apk-contents.txt"
-          grep -q "lib/arm64-v8a/libcfdata.so" "$RUNNER_TEMP/apk-contents.txt"
-          unzip -l app/build/outputs/apk/release/app-release.apk "lib/arm64-v8a/libcfdata.so"
+          unzip -l app/build/outputs/apk/release/app-release.apk \
+            | tee "$RUNNER_TEMP/apk-contents.txt"
 
+          grep -q "lib/arm64-v8a/libcfdata.so" \
+            "$RUNNER_TEMP/apk-contents.txt"
+
+          unzip -l app/build/outputs/apk/release/app-release.apk \
+            "lib/arm64-v8a/libcfdata.so"
+
+      # 整理 APK
       - name: Prepare APK Asset
         run: |
           mkdir -p release_assets
-          cp app/build/outputs/apk/release/app-release.apk release_assets/cfdata-android-arm64.apk
-          cd release_assets
-          sha256sum cfdata-android-arm64.apk | awk '{print $1}' > cfdata-android-arm64.apk.sha256
 
+          cp app/build/outputs/apk/release/app-release.apk \
+            release_assets/cfdata-android-arm64.apk
+
+          cd release_assets
+
+          sha256sum cfdata-android-arm64.apk \
+            | awk '{print $1}' > cfdata-android-arm64.apk.sha256
+
+      # 上传 Android 产物
       - name: Upload Artifact
         uses: actions/upload-artifact@v7
         with:
           name: asset-android-arm64-apk
           path: release_assets/*
 
+
+  # =========================================================
+  # 3. iOS ARM64 后端
+  # =========================================================
   ios-backend:
-    # iOS arm64 后端：Go 无 cgo 不能直接以 iOS 为目标，先交叉编译 darwin/arm64，
-    # 再用 Go 工具 cmd/ios-patch（internal/iosmacho）把 LC_BUILD_VERSION 改为 iOS
-    # 并重写 framework 路径。
-    # 本 job 只产出后端可执行文件，不构建 ObjC 壳、不生成 IPA、不做分发签名/真机验证
-    # （补丁脚本仍执行 ad-hoc 重签）。
     name: iOS backend
     needs: lint
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
+      # Go
       - name: Setup Go
         uses: actions/setup-go@v6
         with:
           go-version: '1.27.4'
 
+      # Node
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
@@ -232,7 +280,7 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
-      # tag push 用 ref_name；dispatch 用输入 version（trim 后非空，不强制 v 前缀）。
+      # 解析版本
       - name: Resolve version
         id: version
         env:
@@ -245,31 +293,35 @@ jobs:
           else
             raw="$REF_NAME"
           fi
-          # 去除首尾空白（含尾部换行）；内部 CR/LF 等非法字符由下方字符集校验拒绝，
-          # 避免多行输入注入 GITHUB_OUTPUT。校验在写 output 之前完成。
-          version=$(printf '%s' "$raw" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+
+          version=$(printf '%s' "$raw" | sed \
+            -e 's/^[[:space:]]*//' \
+            -e 's/[[:space:]]*$//')
+
           case "$version" in
             ''|*[!0-9A-Za-z._-]*)
-              echo "::error::版本号非法（仅允许 0-9A-Za-z._-，可带 v 前缀）"
+              echo "::error::版本号非法（仅允许 0-9A-Za-z._-）"
               exit 1
               ;;
           esac
+
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      # 内嵌根证书包不入库，go:embed 需要它存在；构建前强制下载。
+      # 下载 CA 根证书
       - name: Fetch CA bundle
         run: ./scripts/fetch-ca.sh --force
 
-      # go:embed 需要 internal/webui/dist，先构建前端。
+      # 前端安装
       - name: Frontend install
         working-directory: web
         run: npm ci
 
+      # 前端构建
       - name: Frontend build
         working-directory: web
         run: npm run build
 
-      # v2 入口为 ./cmd/cfdata；目标仍先写成 darwin/arm64，再交给补丁脚本改平台。
+      # 编译 Darwin ARM64 后端
       - name: Build darwin/arm64 backend
         env:
           GOOS: darwin
@@ -280,49 +332,63 @@ jobs:
           go build -trimpath -buildvcs=false \
             -ldflags "-s -w -X main.version=${VERSION}" \
             -o cfdata-darwin-arm64 ./cmd/cfdata
+
           file cfdata-darwin-arm64
 
+      # Mach-O 补丁
       - name: Patch Mach-O for iOS
         env:
           CGO_ENABLED: '0'
         run: |
           go build -o /tmp/ios-patch ./cmd/ios-patch
+
           /tmp/ios-patch cfdata-darwin-arm64 cfdata-ios-arm64
+
           file cfdata-ios-arm64
-          # 真正校验 platform==2、无 /Versions/ 路径且全部 code slot 匹配
-          # （nSpecialSlots=0）；file 仅作信息。
+
+          # 校验 iOS platform、framework 路径和代码签名
           /tmp/ios-patch --verify-only cfdata-ios-arm64
 
+      # 整理 iOS 产物
       - name: Prepare iOS Asset
         run: |
           mkdir -p release_assets
-          mv cfdata-ios-arm64 release_assets/
-          cd release_assets
-          sha256sum cfdata-ios-arm64 | awk '{print $1}' > cfdata-ios-arm64.sha256
 
+          mv cfdata-ios-arm64 release_assets/
+
+          cd release_assets
+
+          sha256sum cfdata-ios-arm64 \
+            | awk '{print $1}' > cfdata-ios-arm64.sha256
+
+      # 上传 iOS 产物
       - name: Upload Artifact
         uses: actions/upload-artifact@v7
         with:
           name: asset-ios-arm64
           path: release_assets/*
 
+
+  # =========================================================
+  # 4. Docker Hub 三架构镜像
+  # =========================================================
   docker:
-    # 多架构 Docker 镜像（linux/amd64 + linux/arm64），推送到 GHCR；仅本 job 申请
-    # packages: write 与 actions: write（GHA 构建缓存），contents: read 供 checkout 使用。
-    # 依赖 [lint, android-apk, ios-backend] 全部成功后才推送镜像，避免其它平台构建失败
-    # 却留下已推送的镜像 tag。
-    name: Docker image (GHCR)
+    name: Docker image (Docker Hub)
+
+    # 所有其它平台构建成功后才发布镜像
     needs: [lint, android-apk, ios-backend]
+
     runs-on: ubuntu-latest
+
     permissions:
       contents: read
-      packages: write
       actions: write
+
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      # tag push 用 ref_name；dispatch 用输入 version（trim 后非空，不强制 v 前缀）。
+      # 解析版本号
       - name: Resolve version
         id: version
         env:
@@ -335,136 +401,144 @@ jobs:
           else
             raw="$REF_NAME"
           fi
-          # 去除首尾空白（含尾部换行）；内部 CR/LF 等非法字符由下方字符集校验拒绝，
-          # 避免多行输入注入 GITHUB_OUTPUT。校验在写 output 之前完成。
-          version=$(printf '%s' "$raw" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+
+          version=$(printf '%s' "$raw" | sed \
+            -e 's/^[[:space:]]*//' \
+            -e 's/[[:space:]]*$//')
+
           case "$version" in
             ''|*[!0-9A-Za-z._-]*)
-              echo "::error::版本号非法（仅允许 0-9A-Za-z._-，可带 v 前缀）"
+              echo "::error::版本号非法（仅允许 0-9A-Za-z._-）"
               exit 1
               ;;
           esac
+
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      # 镜像 tag 与 Release 预发布判定保持一致：版本含 `-` 或 dispatch 勾选
-      # prerelease 时视为预发布，不更新 latest。
+      # 生成 Docker Hub 镜像标签
       - name: Resolve image tags
         id: tags
         env:
           VERSION: ${{ steps.version.outputs.version }}
           PRERELEASE: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.prerelease == 'true') || contains(steps.version.outputs.version, '-') }}
         run: |
-          image="ghcr.io/poemmisty/cfdata-web"
-          # Docker tag 规范：首字符必须为 [A-Za-z0-9_]，后续仅 [A-Za-z0-9_.-]，
-          # 总长 1-128。版本号已由 Resolve version 校验字符集，这里额外拒绝 '.'/'-'
-          # 开头与超长，避免推送到 build-push-action 阶段才报难以定位的 tag 错误。
+          image="docker.io/woshi17/cfdata-web"
+
+          # Docker tag 首字符不能为点或连字符
           case "$VERSION" in
-            ''|.*|-*|*[!0-9A-Za-z_.-]*)
-              echo "::error::Docker 镜像 tag 非法：${VERSION}（需以 0-9A-Za-z_ 开头，仅含 0-9A-Za-z_.-）"
+            ''|.*|-*|*[!a-zA-Z0-9_.-]*)
+              echo "::error::Docker 镜像 tag 非法：${VERSION}"
               exit 1
               ;;
           esac
+
           if [ "${#VERSION}" -gt 128 ]; then
-            echo "::error::Docker 镜像 tag 非法：${VERSION}（长度不可超过 128）"
+            echo "::error::Docker 镜像 tag 长度不能超过 128"
             exit 1
           fi
+
           {
             echo "tags<<EOF"
+
+            # 始终推送版本标签
             printf '%s\n' "${image}:${VERSION}"
+
+            # 正式版才更新 latest
             if [ "$PRERELEASE" != "true" ]; then
               printf '%s\n' "${image}:latest"
             fi
+
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
+      # 检查 Docker Hub 凭据
+      - name: Validate Docker Hub credentials
+        env:
+          DOCKER_HUB_USER: ${{ secrets.DOCKER_HUB_USER }}
+          DOCKER_HUB_TOKEN: ${{ secrets.DOCKER_HUB_TOKEN }}
+        run: |
+          if [ -z "$DOCKER_HUB_USER" ]; then
+            echo "::error::DOCKER_HUB_USER secret is required."
+            exit 1
+          fi
+
+          if [ -z "$DOCKER_HUB_TOKEN" ]; then
+            echo "::error::DOCKER_HUB_TOKEN secret is required."
+            exit 1
+          fi
+
+      # 启用 QEMU，支持 ARM 模拟构建
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
 
+      # 启用 Docker Buildx
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Log in to GHCR
+      # 登录 Docker Hub
+      - name: Log in to Docker Hub
         uses: docker/login-action@v3
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          registry: docker.io
+          username: ${{ secrets.DOCKER_HUB_USER }}
+          password: ${{ secrets.DOCKER_HUB_TOKEN }}
 
+      # 构建并推送三架构镜像
       - name: Build and push multi-arch image
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
-          platforms: linux/amd64,linux/arm64
+
+          # 三种 CPU 架构
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+
           push: true
-          tags: ${{ steps.tags.outputs.tags }}
+
+          # 保留当前 Dockerfile 使用的构建参数
           build-args: |
             VERSION=${{ steps.version.outputs.version }}
             REVISION=${{ github.sha }}
             SOURCE_URL=${{ github.server_url }}/${{ github.repository }}
+
+          # Docker Hub 镜像标签
+          tags: ${{ steps.tags.outputs.tags }}
+
+          # 关闭 provenance 和 SBOM
+          provenance: false
+          sbom: false
+
+          # GHA 构建缓存
           cache-from: type=gha
-          # ignore-error=true：缓存导出失败不阻断镜像推送（需 job 的 actions: write 权限）。
           cache-to: type=gha,mode=max,ignore-error=true
 
-      # 非致命可见性检查：GHCR v2 即使公开包也会先返回 401 Bearer challenge，直接匿名
-      # 请求 manifest 恒为 401 无法区分 Public/Private；因此先向 token 端点换取匿名
-      # pull token，再携带 Authorization: Bearer 请求 manifest。HTTP 200 视为可匿名拉取，
-      # 401/403 或 token 获取/解析失败视为私有/不可匿名拉取，仅输出 warning 与 step
-      # summary 指引（不回显 token），不阻断 Release。
-      - name: Check GHCR package visibility
-        continue-on-error: true
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          image="poemmisty/cfdata-web"
-          token_response=$(curl -sS --connect-timeout 10 --max-time 20 \
-            "https://ghcr.io/token?service=ghcr.io&scope=repository:${image}:pull" || true)
-          token=$(printf '%s' "$token_response" | jq -r '.token // empty' 2>/dev/null || true)
-          code="000"
-          if [ -n "$token" ]; then
-            code=$(curl -sS --connect-timeout 10 --max-time 20 \
-              -o /dev/null -w '%{http_code}' \
-              -H "Authorization: Bearer ${token}" \
-              -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' \
-              "https://ghcr.io/v2/${image}/manifests/${VERSION}" || true)
-          fi
-          if [ -n "$token" ] && [ "$code" = "200" ]; then
-            echo "GHCR 匿名 token 后 manifest 拉取检查通过（HTTP 200）"
-          else
-            reason="manifest HTTP ${code}"
-            if [ -z "$token" ]; then
-              reason="匿名 token 获取/解析失败"
-            fi
-            echo "::warning::GHCR 匿名拉取检查失败（${reason}）；首次推送的 package 默认可能为 Private，请在 GitHub package 设置将 ghcr.io/poemmisty/cfdata-web 设为 Public（或使用 docker login ghcr.io 认证拉取）。"
-            {
-              echo "### GHCR 包可见性提示"
-              echo ""
-              echo "匿名 token 后请求 \`ghcr.io/poemmisty/cfdata-web:${VERSION}\` 的 manifest 结果：${reason}（公开包为 HTTP 200，私有/不可匿名拉取通常为 HTTP 401/403）。"
-              echo "首次推送的 GHCR package 默认为 Private。请在 GitHub 仓库或 package 设置中将 \`cfdata-web\` 设为 Public，或改用 \`docker login ghcr.io\` 认证后拉取。"
-            } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
-          fi
 
+  # =========================================================
+  # 5. GitHub Release
+  # =========================================================
   release:
     name: Release
-    # 等待静态检查、Android APK、iOS 后端与 Docker 镜像完成，再与桌面产物一起发布。
+
     needs: [lint, android-apk, ios-backend, docker]
+
     runs-on: ubuntu-latest
-    # 仅本 job 需要写权限：创建/更新 Release、上传资产。同 run 内
-    # download-artifact 使用 runner 运行时令牌，无需额外 actions scope。
+
     permissions:
       contents: write
+
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          # dispatch 构建当前提交；tag push 构建 tag 指向的提交。
           fetch-depth: 0
 
+      # Go
       - name: Setup Go
         uses: actions/setup-go@v6
         with:
           go-version: '1.27.4'
 
+      # Node
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
@@ -472,16 +546,17 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
-      # go:embed 需要 internal/webui/dist，先构建前端。
+      # 前端安装
       - name: Frontend install
         working-directory: web
         run: npm ci
 
+      # 前端构建
       - name: Frontend build
         working-directory: web
         run: npm run build
 
-      # tag push 用 ref_name；dispatch 用输入 version（trim 后非空，不强制 v 前缀）。
+      # 解析版本号
       - name: Resolve version
         id: version
         env:
@@ -494,88 +569,106 @@ jobs:
           else
             raw="$REF_NAME"
           fi
-          # 去除首尾空白（含尾部换行）；内部 CR/LF 等非法字符由下方字符集校验拒绝，
-          # 避免多行输入注入 GITHUB_OUTPUT。校验在写 output 之前完成。
-          version=$(printf '%s' "$raw" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+
+          version=$(printf '%s' "$raw" | sed \
+            -e 's/^[[:space:]]*//' \
+            -e 's/[[:space:]]*$//')
+
           case "$version" in
             ''|*[!0-9A-Za-z._-]*)
-              echo "::error::版本号非法（仅允许 0-9A-Za-z._-，可带 v 前缀）"
+              echo "::error::版本号非法（仅允许 0-9A-Za-z._-）"
               exit 1
               ;;
           esac
+
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      # 内嵌根证书包不入库，发布构建前必须下载，供 go:embed 使用。
+      # 下载 CA 根证书
       - name: Fetch CA bundle
         run: ./scripts/fetch-ca.sh --force
 
-      # 版本按原样注入（如 v2.0.0）；脚本输出 v1 同名产物与 *.sha256/SHA256SUMS。
+      # 构建桌面端全部产物
       - name: Build release artifacts
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: ./scripts/build-release.sh --all "$VERSION"
 
-      # 桌面校验逻辑保持不变：先校验 SHA256SUMS 与各 .sha256，再合入 Android APK。
+      # 校验桌面端 SHA256
       - name: Verify checksums
         run: |
           test -f dist/SHA256SUMS
-          ( cd dist && sha256sum -c SHA256SUMS )
+
+          (
+            cd dist
+            sha256sum -c SHA256SUMS
+          )
+
           for f in dist/*.sha256; do
             base="${f%.sha256}"
+
             expected="$(cat "$f")"
+
             actual="$(sha256sum "$base" | awk '{print $1}')"
+
             if [ "$expected" != "$actual" ]; then
               echo "::error::校验失败: $base"
               exit 1
             fi
           done
 
-      # 下载 android-apk job 上传的 APK 与 .sha256 到 dist/，随 Release 一并发布。
+      # 下载 Android APK
       - name: Download Android APK
         uses: actions/download-artifact@v8
         with:
           name: asset-android-arm64-apk
           path: dist
 
+      # 校验 Android APK
       - name: Verify Android checksum
         run: |
           test -f dist/cfdata-android-arm64.apk
           test -f dist/cfdata-android-arm64.apk.sha256
+
           expected="$(cat dist/cfdata-android-arm64.apk.sha256)"
+
           actual="$(sha256sum dist/cfdata-android-arm64.apk | awk '{print $1}')"
+
           if [ "$expected" != "$actual" ]; then
             echo "::error::Android APK 校验失败"
             exit 1
           fi
 
-      # 下载 ios-backend job 上传的 iOS 后端与 .sha256 到 dist/，随 Release 一并发布。
+      # 下载 iOS 后端
       - name: Download iOS backend
         uses: actions/download-artifact@v8
         with:
           name: asset-ios-arm64
           path: dist
 
+      # 校验 iOS 后端
       - name: Verify iOS checksum
         run: |
           test -f dist/cfdata-ios-arm64
           test -f dist/cfdata-ios-arm64.sha256
+
           expected="$(cat dist/cfdata-ios-arm64.sha256)"
+
           actual="$(sha256sum dist/cfdata-ios-arm64 | awk '{print $1}')"
+
           if [ "$expected" != "$actual" ]; then
             echo "::error::iOS 后端校验失败"
             exit 1
           fi
 
-      # 记录发布构建时间（Asia/Shanghai）并写入 GITHUB_OUTPUT，供 Release 公告模板使用。
+      # 记录构建时间
       - name: Get build time
         id: time
         run: |
           build_time=$(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S %z')
+
           echo "build_time=$build_time" >> "$GITHUB_OUTPUT"
 
-      # 与 v1 相同的变更日志生成逻辑：查找上一个非 draft Release（正式版按 prerelease
-      # 过滤），生成 compare 链接与提交列表；输出名沿用 v1 大写形式。tag 不存在时回退
-      # 到首次发布文案。
+      # 生成更新日志
       - name: Generate changelog
         id: changelog
         env:
@@ -590,36 +683,47 @@ jobs:
             --jq '[.[] | select(.draft == false and .tag_name != env.VERSION and (env.CURRENT_PRERELEASE == "true" or .prerelease == false))][0].tag_name // ""')"
 
           if [ -n "$previous_tag" ] && git rev-parse "$previous_tag^{commit}" >/dev/null 2>&1; then
+
             changelog="$(git log --no-merges --pretty=format:'- %s (%h)' "$previous_tag..$CURRENT_SHA")"
+
             if [ -z "$changelog" ]; then
               changelog="- 本次没有新增提交"
             fi
+
             compare_url="https://github.com/${GITHUB_REPOSITORY}/compare/${previous_tag}...${VERSION}"
+
             compare_link="[${previous_tag}...${VERSION}](${compare_url})"
+
           else
+
             previous_tag=""
             compare_url=""
             compare_link="无"
+
             changelog="- 首次发布，未找到上一个 Release 基准"
+
           fi
 
           {
             echo "PREVIOUS_TAG=$previous_tag"
             echo "COMPARE_URL=$compare_url"
             echo "COMPARE_LINK=$compare_link"
+
             echo "CHANGELOG<<EOF"
             printf '%s\n' "$changelog"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
-      # 与 v1 相同：softprops/action-gh-release 创建或更新 Release 并上传 dist/*。
-      # 使用 V1 风格中文模板，关闭 generate_release_notes 避免 GitHub 自动追加英文说明。
+      # 发布 GitHub Release
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           name: CFData-WEB Release ${{ steps.version.outputs.version }}
+
           tag_name: ${{ steps.version.outputs.version }}
+
           target_commitish: ${{ github.sha }}
+
           body: |
             ## ${{ steps.version.outputs.version }} 发布说明
 
@@ -647,20 +751,45 @@ jobs:
 
             ### Docker 镜像
 
-            镜像地址：`ghcr.io/poemmisty/cfdata-web:${{ steps.version.outputs.version }}`（非预发布版本同时更新 `latest`；支持 `linux/amd64` 与 `linux/arm64`）。
+            Docker Hub 镜像地址：
+
+            `docker.io/woshi17/cfdata-web:${{ steps.version.outputs.version }}`
+
+            正式版本同时更新 `latest` 标签，预发布版本不会覆盖 `latest`。
+
+            支持以下架构：
+
+            - linux/amd64
+            - linux/arm64
+            - linux/arm/v7
+
+            Docker 运行命令：
 
             ```bash
             docker run -d --name cfdata-web -p 13335:13335 \
               -v cfdata-data:/data \
-              ghcr.io/poemmisty/cfdata-web:${{ steps.version.outputs.version }}
+              docker.io/woshi17/cfdata-web:${{ steps.version.outputs.version }}
             ```
 
-            容器默认以非 root 用户运行 `cfdata web --addr 0.0.0.0:13335`，配置、缓存、资产、日志与导出均持久化在 `/data` 卷；启用登录认证可追加 `web --addr 0.0.0.0:13335 --user admin --password 'change-me'`。
+            容器默认以非 root 用户运行：
 
-            > 首次推送的 GHCR 包默认为 Private：匿名拉取前请在 GitHub package 设置将 `ghcr.io/poemmisty/cfdata-web` 设为 Public，或先执行 `docker login ghcr.io` 认证拉取。
+            `cfdata web --addr 0.0.0.0:13335`
+
+            配置、缓存、资产、日志与导出均持久化在 `/data` 卷。
+
+            启用登录认证可追加：
+
+            `web --addr 0.0.0.0:13335 --user admin --password 'change-me'`
+
+            Docker Hub 仓库需要设置为 Public 才能匿名拉取。私有仓库需要先登录 Docker Hub。
+
           files: dist/*
+
           fail_on_unmatched_files: true
+
           generate_release_notes: false
+
           prerelease: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.prerelease == 'true') || contains(steps.version.outputs.version, '-') }}
+
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
